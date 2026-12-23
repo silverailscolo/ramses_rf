@@ -22,12 +22,14 @@ from logging.handlers import (
 from os import PathLike
 from queue import Queue
 from types import TracebackType
+from typing import Literal
 
 from .version import VERSION
 
 type _SysExcInfoT = (
     tuple[type[BaseException], BaseException, TracebackType | None]
     | tuple[None, None, None]
+    | Literal[False]
     | None
 )
 
@@ -285,6 +287,7 @@ def set_logger_timesource(dtm_now: Callable[[], dt]) -> None:
 def set_packet_logging(
     logger: logging.Logger,
     cc_console: bool = False,
+    enabled: bool = True,
     packet_log_path: str | None = "",
     packet_log_prefix: str | None = "packet_log",
     packet_log_retention_days: int | None = 7,
@@ -327,6 +330,13 @@ def set_packet_logging(
         handler
     ) in logger.handlers:  # dont use logger.hasHandlers() as not propagating
         logger.removeHandler(handler)
+
+    if not enabled:
+        # An intentional, first-class disable (ramses_cc issue 1508): no
+        # handler, no error noise — unlike the empty-path misconfiguration
+        # guard below, which remains a warning sign worth logging.
+        _LOGGER.info("Packet logging is disabled (enabled=False)")
+        return None
 
     handlers: list[logging.Handler] = []
 
