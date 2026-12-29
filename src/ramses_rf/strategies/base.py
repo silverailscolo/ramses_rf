@@ -14,8 +14,9 @@ from typing import Protocol, cast, runtime_checkable
 from ramses_rf.enums import DevType
 from ramses_rf.exceptions import BindingError, DeviceNotFaked
 from ramses_rf.models import HvacState
+from ramses_rf.models.hvac_schemas import _2411_PARAMS_SCHEMA, FanParamInfo
 from ramses_rf.typing import SchemaT
-from ramses_tx.const import Code, IndexT
+from ramses_tx.const import Code, IndexT, Verb
 from ramses_tx.typing import DeviceIdT
 
 
@@ -96,6 +97,44 @@ class HvacStrategy(Protocol):
 
     # --- Binding ---
 
+    @property
+    def requires_bound_remote(self) -> bool:
+        """True when the unit only accepts writes from a bound remote.
+
+        Units with this flag ignore ``W`` frames sourced from the
+        gateway's own ``18:`` address (e.g. Meltem M-WRG, ramses-rf
+        issue 1407).  Write paths must then impersonate a bound REM/DIS
+        or fail loudly — silently falling back to the HGI produces a
+        write the hardware ignores.
+
+        :returns: True if writes require a bound remote as source.
+        :rtype: bool
+        """
+        ...
+
+    @property
+    def protected_params(self) -> frozenset[str]:
+        """2411 parameter IDs whose writes are refused as dangerous.
+
+        :returns: Uppercase two-digit hex parameter IDs.
+        :rtype: frozenset[str]
+        """
+        ...
+
+    @property
+    def fan_params(self) -> dict[str, FanParamInfo]:
+        """The vendor's complete applicable 2411 parameter table.
+
+        Base (vendor-neutral) entries plus the vendor overlay — or a
+        wholesale replacement table for vendors whose namespace is
+        disjoint (e.g. Meltem Kennzahlen).  Authoritative: parameter
+        IDs absent from this table are unmapped for the vendor.
+
+        :returns: Parameter ID (uppercase hex) to parameter info.
+        :rtype: dict[str, FanParamInfo]
+        """
+        ...
+
     def binding_codes(self) -> tuple[Code, ...]:
         """Codes to send during binding process.
 
@@ -164,6 +203,44 @@ class VentilationControlStrategy(Protocol):
         ...
 
 
+@runtime_checkable
+class AirflowControlStrategy(Protocol):
+    """Capability interface for free-airflow (m³/h) control.
+
+    Strategies for units that accept arbitrary airflows — rather than
+    only preset modes — implement this so consumers can offer a numeric
+    airflow control without vendor knowledge (ramses-rf issue 1407).
+    """
+
+    @property
+    def airflow_limits(self) -> tuple[int, int, int]:
+        """The (min, max, step) airflow in m³/h the unit accepts.
+
+        :returns: Tuple of (minimum, maximum, step) in m³/h.
+        :rtype: tuple[int, int, int]
+        """
+        ...
+
+    def build_airflow_frame(
+        self, supply_flow: int, extract_flow: int | None = None
+    ) -> tuple[Verb, Code, str]:
+        """Build the frame commanding the given airflow(s) in m³/h.
+
+        A balanced airflow (``extract_flow`` None or equal to
+        ``supply_flow``) renders the unit's balanced form; unequal flows
+        render its unbalanced form.
+
+        :param supply_flow: Supply airflow in m³/h.
+        :type supply_flow: int
+        :param extract_flow: Extract airflow in m³/h, or None for balanced.
+        :type extract_flow: int | None
+        :returns: ``(verb, code, payload)`` for the command frame.
+        :rtype: tuple[Verb, Code, str]
+        :raises ValueError: If a flow is outside :attr:`airflow_limits`.
+        """
+        ...
+
+
 class HvacStrategyBase:
     """Base implementation with all-vendor normalisations.
 
@@ -212,6 +289,25 @@ class HvacStrategyBase:
     #: Binding codes — overridden by subclasses
     _binding_codes: tuple[Code, ...] = (Code._22F1, Code._22F3)
 
+    #: True when the unit only accepts writes from a bound remote —
+    #: overridden by subclasses (e.g. Meltem M-WRG)
+    requires_bound_remote: bool = False
+
+    #: 2411 parameter IDs (uppercase hex, two digits) whose writes are
+    #: refused because they are destructive or dangerous — overridden
+    #: by subclasses.  Meltem's ``5D`` (Kennzahl 93) is a factory reset
+    #: (ramses-rf issue 1407).
+    protected_params: frozenset[str] = frozenset()
+
+    #: Vendor 2411 table entries overlaid on the base table: an entry
+    #: overrides the base definition for that ID, a value of None
+    #: removes the base entry for this vendor.  Empty by default —
+    #: the vendor decodes exactly as the base table (ramses-rf issue
+    #: 1407, slice F2).  Vendors whose parameter namespace shares
+    #: nothing with the base (e.g. Meltem Kennzahlen) instead replace
+    #: :attr:`fan_params` wholesale.
+    _2411_param_overrides: dict[str, FanParamInfo | None] = {}
+
     # --- Fan mode mapping ---
 
     def fan_mode_to_hex(self, fan_mode: str) -> str:
@@ -254,6 +350,48 @@ class HvacStrategyBase:
         """All valid fan modes for this scheme (hex → name)."""
         return dict(self._mode_map)
 
+    def build_mode_frame(
+        self,
+        mode: str,
+        *,
+        index: str = "00",
+        mode_max: str | None = None,
+        legacy_format: bool = False,
+    ) -> tuple[Verb, Code, str]:
+        """Build the frame structure for a fan-mode set command.
+
+        Frame construction hook for vendor strategies (ramses-rf
+        issue 1407): the builder layer keeps transport concerns
+        (addressing, priority, repeats) but delegates the frame shape —
+        verb, opcode and payload — to the strategy, since vendors may
+        set modes with different opcodes or payload structures (e.g.
+        Meltem's ``W 22F4`` block instead of ``I 22F1``).
+
+        The default implementation reproduces the standard ``I 22F1``
+        frame byte-for-byte; vendor strategies override it.  ``mode``
+        is the resolved mode key from this strategy's ``fan_modes``
+        map — for vendors whose frames do not carry the mode as a
+        single byte it is an internal token to re-interpret here.
+
+        :param mode: Resolved mode key (hex) from ``fan_modes``.
+        :type mode: str
+        :param index: Frame index byte (usually ``"00"``).
+        :type index: str
+        :param mode_max: Max mode byte, appended unless legacy format.
+        :type mode_max: str | None
+        :param legacy_format: Omit the mode_max trailer when True.
+        :type legacy_format: bool
+        :returns: Tuple of (verb, code, payload hex string).
+        :rtype: tuple[Verb, Code, str]
+        """
+        from ramses_tx.const import I_  # noqa: PLC0415
+
+        if legacy_format or not mode_max:
+            payload = f"{index}{mode}"
+        else:
+            payload = f"{index}{mode}{mode_max}"
+        return I_, Code._22F1, payload
+
     @property
     def aliases(self) -> dict[str, str]:
         """Vendor fan-mode aliases (alias → canonical name).
@@ -274,6 +412,28 @@ class HvacStrategyBase:
         return dict(self._boost_aliases)
 
     # --- Payload quirks ---
+
+    @property
+    def fan_params(self) -> dict[str, FanParamInfo]:
+        """The vendor's 2411 parameter table: base plus overlay.
+
+        Entries in :attr:`_2411_param_overrides` override the base
+        definition; an override of None removes the base entry for this
+        vendor.  With an empty overlay this is exactly the base table —
+        no behaviour change for existing vendors.
+
+        :returns: Parameter ID (two-digit hex) → definition.
+        :rtype: dict[str, FanParamInfo]
+        """
+        if not self._2411_param_overrides:
+            return dict(_2411_PARAMS_SCHEMA)
+        merged = dict(_2411_PARAMS_SCHEMA)
+        for param_id, info in self._2411_param_overrides.items():
+            if info is None:
+                merged.pop(param_id, None)
+            else:
+                merged[param_id] = info
+        return merged
 
     def apply_quirk(
         self,
@@ -309,6 +469,22 @@ class HvacStrategyBase:
                 mutated["indoor_humidity"] = None
             if mutated.get("outdoor_humidity") == 0.0:
                 mutated["outdoor_humidity"] = None
+
+        # QUIRK: 2411 vendor-aware description re-interpretation
+        # Parse-time decode is context-free and uses the base table, so a
+        # parameter ID that means something different for this vendor (or
+        # doesn't exist in the base at all, e.g. Meltem Kennzahlen) is
+        # mislabeled or bare.  Post-parse we know the device, so rewrite
+        # the description from the vendor table — layering intact
+        # (ramses-rf issue 1407, slice F3).  With an empty overlay the
+        # vendor table IS the base table and this is a no-op.
+        if msg_code == Code._2411 and "parameter" in mutated:
+            param_id = str(mutated["parameter"]).upper()
+            vendor_info = self.fan_params.get(param_id)
+            if vendor_info is not None and (
+                mutated.get("description") != vendor_info.description
+            ):
+                mutated["description"] = vendor_info.description
 
         # QUIRK: 31D9 raw-hex fan_mode → None (semantic-value preservation)
         # For long-payload devices (Orcon, Brofer, etc.), the 31D9 parser
